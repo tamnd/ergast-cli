@@ -1,54 +1,97 @@
 // Package ergast is the library behind the ergast command line:
-// the HTTP client, request shaping, and the typed data models for ergast.
+// the HTTP client, request shaping, and the typed data models for the
+// Jolpica Ergast Formula 1 API.
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// transient failures (429 and 5xx) that any public API throws under load.
 package ergast
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strings"
+	"strconv"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to ergast. A real, honest
+// DefaultUserAgent identifies the client to the Jolpica API. A real, honest
 // User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "ergast/dev (+https://github.com/tamnd/ergast-cli)"
+const DefaultUserAgent = "ergast-cli/0.1.0 (github.com/tamnd/ergast-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at ergast.com; change it once you
-// know the real endpoints you want to read.
-const Host = "ergast.com"
+// Host is the API host this client talks to.
+const Host = "api.jolpi.ca"
 
 // BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+const BaseURL = "https://api.jolpi.ca/ergast/f1"
 
-// Client talks to ergast over HTTP.
+// Config holds client configuration.
+type Config struct {
+	BaseURL   string
+	UserAgent string
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
+}
+
+// DefaultConfig returns a Config with sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   BaseURL,
+		UserAgent: DefaultUserAgent,
+		Rate:      200 * time.Millisecond,
+		Timeout:   30 * time.Second,
+		Retries:   3,
+	}
+}
+
+// Client talks to the Jolpica Ergast F1 API over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
+	BaseURL   string
 	// Rate is the minimum gap between requests. Zero means no pacing.
 	Rate    time.Duration
 	Retries int
 
+	mu   sync.Mutex
 	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
+// NewClient returns a Client with sensible defaults.
 func NewClient() *Client {
+	cfg := DefaultConfig()
 	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		HTTP:      &http.Client{Timeout: cfg.Timeout},
+		UserAgent: cfg.UserAgent,
+		BaseURL:   cfg.BaseURL,
+		Rate:      cfg.Rate,
+		Retries:   cfg.Retries,
 	}
+}
+
+// NewClientFromConfig builds a Client from a Config.
+func NewClientFromConfig(cfg Config) *Client {
+	c := NewClient()
+	if cfg.BaseURL != "" {
+		c.BaseURL = cfg.BaseURL
+	}
+	if cfg.UserAgent != "" {
+		c.UserAgent = cfg.UserAgent
+	}
+	if cfg.Rate > 0 {
+		c.Rate = cfg.Rate
+	}
+	if cfg.Retries > 0 {
+		c.Retries = cfg.Retries
+	}
+	if cfg.Timeout > 0 {
+		c.HTTP.Timeout = cfg.Timeout
+	}
+	return c
 }
 
 // Get fetches url and returns the response body. It paces and retries according
@@ -83,6 +126,7 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -109,6 +153,8 @@ func (c *Client) pace() {
 	if c.Rate <= 0 {
 		return
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if wait := c.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
@@ -123,78 +169,342 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on ergast.com. It is a stand-in for the typed records you
-// will model from the real ergast endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `ergast cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- Data models ---
+
+// RaceResult is one driver's result in a race.
+type RaceResult struct {
+	Season      string `json:"season"`
+	Round       int    `json:"round"`
+	RaceName    string `json:"race_name"`
+	Circuit     string `json:"circuit"`
+	Date        string `json:"date"`
+	Position    int    `json:"position"`
+	DriverID    string `json:"driver_id"`
+	DriverName  string `json:"driver_name"`
+	Constructor string `json:"constructor"`
+	Points      string `json:"points"`
+	Laps        string `json:"laps"`
+	Time        string `json:"time,omitempty"`
+	Status      string `json:"status"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
+// DriverStanding is one driver's standing in a championship.
+type DriverStanding struct {
+	Season      string `json:"season"`
+	Position    int    `json:"position"`
+	Points      string `json:"points"`
+	Wins        string `json:"wins"`
+	DriverID    string `json:"driver_id"`
+	Name        string `json:"name"`
+	Nationality string `json:"nationality"`
+	Constructor string `json:"constructor"`
+}
+
+// ConstructorStanding is one constructor's standing in a championship.
+type ConstructorStanding struct {
+	Season          string `json:"season"`
+	Position        int    `json:"position"`
+	Points          string `json:"points"`
+	Wins            string `json:"wins"`
+	ConstructorID   string `json:"constructor_id"`
+	Name            string `json:"name"`
+	Nationality     string `json:"nationality"`
+}
+
+// Driver is an F1 driver's biography record.
+type Driver struct {
+	ID          string `json:"id"`
+	Code        string `json:"code,omitempty"`
+	Number      string `json:"number,omitempty"`
+	GivenName   string `json:"given_name"`
+	FamilyName  string `json:"family_name"`
+	Nationality string `json:"nationality"`
+	DateOfBirth string `json:"date_of_birth,omitempty"`
+}
+
+// Race is one entry in a season schedule.
+type Race struct {
+	Season  string `json:"season"`
+	Round   int    `json:"round"`
+	Name    string `json:"name"`
+	Circuit string `json:"circuit"`
+	Date    string `json:"date"`
+	Time    string `json:"time,omitempty"`
+	URL     string `json:"url,omitempty"`
+}
+
+// --- raw API response shapes ---
+
+type mrData struct {
+	Total      string `json:"total"`
+	RaceTable  *rawRaceTable  `json:"RaceTable,omitempty"`
+	StandingsTable *rawStandingsTable `json:"StandingsTable,omitempty"`
+	DriverTable *rawDriverTable `json:"DriverTable,omitempty"`
+	SeasonTable *rawSeasonTable `json:"SeasonTable,omitempty"`
+}
+
+type apiResp struct {
+	MRData mrData `json:"MRData"`
+}
+
+type rawRaceTable struct {
+	Season string    `json:"season"`
+	Races  []rawRace `json:"Races"`
+}
+
+type rawRace struct {
+	Season   string       `json:"season"`
+	Round    string       `json:"round"`
+	RaceName string       `json:"raceName"`
+	Date     string       `json:"date"`
+	Time     string       `json:"time"`
+	URL      string       `json:"url"`
+	Circuit  rawCircuit   `json:"Circuit"`
+	Results  []rawResult  `json:"Results,omitempty"`
+}
+
+type rawCircuit struct {
+	CircuitID   string `json:"circuitId"`
+	CircuitName string `json:"circuitName"`
+}
+
+type rawResult struct {
+	Position    string     `json:"position"`
+	Points      string     `json:"points"`
+	Laps        string     `json:"laps"`
+	Status      string     `json:"status"`
+	Driver      rawDriver  `json:"Driver"`
+	Constructor rawConstructor `json:"Constructor"`
+	Time        *rawTime   `json:"Time,omitempty"`
+}
+
+type rawTime struct {
+	Time string `json:"time"`
+}
+
+type rawDriver struct {
+	DriverID    string `json:"driverId"`
+	Code        string `json:"code"`
+	PermanentNumber string `json:"permanentNumber"`
+	GivenName   string `json:"givenName"`
+	FamilyName  string `json:"familyName"`
+	Nationality string `json:"nationality"`
+	DateOfBirth string `json:"dateOfBirth"`
+}
+
+type rawConstructor struct {
+	ConstructorID string `json:"constructorId"`
+	Name          string `json:"name"`
+	Nationality   string `json:"nationality"`
+}
+
+type rawStandingsTable struct {
+	StandingsLists []rawStandingsList `json:"StandingsLists"`
+}
+
+type rawStandingsList struct {
+	Season           string                `json:"season"`
+	DriverStandings  []rawDriverStanding   `json:"DriverStandings,omitempty"`
+	ConstructorStandings []rawConstructorStanding `json:"ConstructorStandings,omitempty"`
+}
+
+type rawDriverStanding struct {
+	Position     string          `json:"position"`
+	Points       string          `json:"points"`
+	Wins         string          `json:"wins"`
+	Driver       rawDriver       `json:"Driver"`
+	Constructors []rawConstructor `json:"Constructors"`
+}
+
+type rawConstructorStanding struct {
+	Position    string         `json:"position"`
+	Points      string         `json:"points"`
+	Wins        string         `json:"wins"`
+	Constructor rawConstructor `json:"Constructor"`
+}
+
+type rawDriverTable struct {
+	Drivers []rawDriver `json:"Drivers"`
+}
+
+type rawSeasonTable struct {
+	Seasons []rawSeason `json:"Seasons"`
+}
+
+type rawSeason struct {
+	Season string `json:"season"`
+	URL    string `json:"url"`
+}
+
+// --- API methods ---
+
+// Results fetches race results for season/round. Returns one record per driver.
+func (c *Client) Results(ctx context.Context, season string, round int) ([]*RaceResult, error) {
+	url := fmt.Sprintf("%s/%s/results/%d.json", c.BaseURL, season, round)
 	body, err := c.Get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
+	var resp apiResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse results: %w", err)
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
+	if resp.MRData.RaceTable == nil || len(resp.MRData.RaceTable.Races) == 0 {
+		return nil, nil
+	}
+	race := resp.MRData.RaceTable.Races[0]
+	roundN, _ := strconv.Atoi(race.Round)
+	var out []*RaceResult
+	for _, r := range race.Results {
+		pos, _ := strconv.Atoi(r.Position)
+		t := ""
+		if r.Time != nil {
+			t = r.Time.Time
 		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+		out = append(out, &RaceResult{
+			Season:      race.Season,
+			Round:       roundN,
+			RaceName:    race.RaceName,
+			Circuit:     race.Circuit.CircuitName,
+			Date:        race.Date,
+			Position:    pos,
+			DriverID:    r.Driver.DriverID,
+			DriverName:  r.Driver.GivenName + " " + r.Driver.FamilyName,
+			Constructor: r.Constructor.Name,
+			Points:      r.Points,
+			Laps:        r.Laps,
+			Time:        t,
+			Status:      r.Status,
+		})
 	}
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// Standings fetches driver championship standings for a season.
+func (c *Client) Standings(ctx context.Context, season string) ([]*DriverStanding, error) {
+	url := fmt.Sprintf("%s/%s/driverStandings.json", c.BaseURL, season)
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return out
+	var resp apiResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse standings: %w", err)
+	}
+	if resp.MRData.StandingsTable == nil || len(resp.MRData.StandingsTable.StandingsLists) == 0 {
+		return nil, nil
+	}
+	list := resp.MRData.StandingsTable.StandingsLists[0]
+	var out []*DriverStanding
+	for _, s := range list.DriverStandings {
+		pos, _ := strconv.Atoi(s.Position)
+		constructor := ""
+		if len(s.Constructors) > 0 {
+			constructor = s.Constructors[0].Name
+		}
+		out = append(out, &DriverStanding{
+			Season:      list.Season,
+			Position:    pos,
+			Points:      s.Points,
+			Wins:        s.Wins,
+			DriverID:    s.Driver.DriverID,
+			Name:        s.Driver.GivenName + " " + s.Driver.FamilyName,
+			Nationality: s.Driver.Nationality,
+			Constructor: constructor,
+		})
+	}
+	return out, nil
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+// ConstructorStandings fetches constructor championship standings for a season.
+func (c *Client) ConstructorStandings(ctx context.Context, season string) ([]*ConstructorStanding, error) {
+	url := fmt.Sprintf("%s/%s/constructorStandings.json", c.BaseURL, season)
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
 	}
-	return s
+	var resp apiResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse constructor standings: %w", err)
+	}
+	if resp.MRData.StandingsTable == nil || len(resp.MRData.StandingsTable.StandingsLists) == 0 {
+		return nil, nil
+	}
+	list := resp.MRData.StandingsTable.StandingsLists[0]
+	var out []*ConstructorStanding
+	for _, s := range list.ConstructorStandings {
+		pos, _ := strconv.Atoi(s.Position)
+		out = append(out, &ConstructorStanding{
+			Season:        list.Season,
+			Position:      pos,
+			Points:        s.Points,
+			Wins:          s.Wins,
+			ConstructorID: s.Constructor.ConstructorID,
+			Name:          s.Constructor.Name,
+			Nationality:   s.Constructor.Nationality,
+		})
+	}
+	return out, nil
+}
+
+// Drivers fetches the list of all F1 drivers, paginated. limit=0 returns default page.
+func (c *Client) Drivers(ctx context.Context, limit, offset int) ([]*Driver, error) {
+	url := fmt.Sprintf("%s/drivers.json", c.BaseURL)
+	if limit > 0 {
+		url += fmt.Sprintf("?limit=%d&offset=%d", limit, offset)
+	}
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	var resp apiResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse drivers: %w", err)
+	}
+	if resp.MRData.DriverTable == nil {
+		return nil, nil
+	}
+	var out []*Driver
+	for _, d := range resp.MRData.DriverTable.Drivers {
+		out = append(out, &Driver{
+			ID:          d.DriverID,
+			Code:        d.Code,
+			Number:      d.PermanentNumber,
+			GivenName:   d.GivenName,
+			FamilyName:  d.FamilyName,
+			Nationality: d.Nationality,
+			DateOfBirth: d.DateOfBirth,
+		})
+	}
+	return out, nil
+}
+
+// Schedule fetches the race schedule for a season.
+func (c *Client) Schedule(ctx context.Context, season string) ([]*Race, error) {
+	url := fmt.Sprintf("%s/%s/races.json", c.BaseURL, season)
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	var resp apiResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse schedule: %w", err)
+	}
+	if resp.MRData.RaceTable == nil {
+		return nil, nil
+	}
+	var out []*Race
+	for _, r := range resp.MRData.RaceTable.Races {
+		roundN, _ := strconv.Atoi(r.Round)
+		out = append(out, &Race{
+			Season:  r.Season,
+			Round:   roundN,
+			Name:    r.RaceName,
+			Circuit: r.Circuit.CircuitName,
+			Date:    r.Date,
+			Time:    r.Time,
+			URL:     r.URL,
+		})
+	}
+	return out, nil
 }

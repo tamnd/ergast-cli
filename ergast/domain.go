@@ -2,8 +2,7 @@ package ergast
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"fmt"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
@@ -19,9 +18,6 @@ import (
 // ergast:// URIs by routing to the operations Register installs. The same
 // Domain also builds the standalone ergast binary (see cli.NewApp), so the
 // binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the ergast driver. It carries no state; the per-run client is
@@ -36,40 +32,69 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "ergast",
-			Short:  "A command line for ergast.",
-			Long: `A command line for ergast.
+			Short:  "Formula 1 results, standings, drivers and schedules.",
+			Long: `ergast is a command line for Formula 1 data via the Jolpica Ergast API.
 
-ergast reads public ergast data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+It reads race results, championship standings, driver biographies, and season
+schedules over plain HTTPS with no API key required.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/ergast-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `ergast page` and
-	// `ant get ergast://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// results: race results for a season/round
+	kit.Handle(app, kit.OpMeta{
+		Name:    "results",
+		Group:   "read",
+		Summary: "Get race results for a season and round",
+		Args: []kit.Arg{
+			{Name: "season", Help: "F1 season year (e.g. 2024)"},
+			{Name: "round", Help: "race round number (e.g. 1)"},
+		},
+	}, handleResults)
 
-	// List op: members of a page, the home of `ergast links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// ergast://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// standings: driver championship standings
+	kit.Handle(app, kit.OpMeta{
+		Name:    "standings",
+		Group:   "read",
+		List:    true,
+		Summary: "Get driver championship standings for a season",
+		Args:    []kit.Arg{{Name: "season", Help: "F1 season year (e.g. 2024)"}},
+	}, handleStandings)
+
+	// constructor-standings: constructor championship standings
+	kit.Handle(app, kit.OpMeta{
+		Name:    "constructor-standings",
+		Group:   "read",
+		List:    true,
+		Summary: "Get constructor championship standings for a season",
+		Args:    []kit.Arg{{Name: "season", Help: "F1 season year (e.g. 2024)"}},
+	}, handleConstructorStandings)
+
+	// drivers: list all F1 drivers
+	kit.Handle(app, kit.OpMeta{
+		Name:    "drivers",
+		Group:   "read",
+		List:    true,
+		Summary: "List F1 drivers",
+	}, handleDrivers)
+
+	// schedule: race schedule for a season
+	kit.Handle(app, kit.OpMeta{
+		Name:    "schedule",
+		Group:   "read",
+		List:    true,
+		Summary: "Get race schedule for a season",
+		Args:    []kit.Arg{{Name: "season", Help: "F1 season year (e.g. 2024)"}},
+	}, handleSchedule)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -88,40 +113,113 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type resultsInput struct {
+	Season string  `kit:"arg" help:"F1 season year (e.g. 2024)"`
+	Round  int     `kit:"arg" help:"race round number (e.g. 1)"`
+	Limit  int     `kit:"flag,inherit" help:"max results to show (0 = all)"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type standingsInput struct {
+	Season string  `kit:"arg" help:"F1 season year (e.g. 2024)"`
+	Limit  int     `kit:"flag,inherit" help:"max results to show (0 = all)"`
+	Client *Client `kit:"inject"`
+}
+
+type constructorStandingsInput struct {
+	Season string  `kit:"arg" help:"F1 season year (e.g. 2024)"`
+	Limit  int     `kit:"flag,inherit" help:"max results to show (0 = all)"`
+	Client *Client `kit:"inject"`
+}
+
+type driversInput struct {
+	Limit  int     `kit:"flag,inherit" help:"max drivers to return"`
+	Client *Client `kit:"inject"`
+}
+
+type scheduleInput struct {
+	Season string  `kit:"arg" help:"F1 season year (e.g. 2024)"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func handleResults(ctx context.Context, in resultsInput, emit func(*RaceResult) error) error {
+	results, err := in.Client.Results(ctx, in.Season, in.Round)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
+	limit := in.Limit
+	for i, r := range results {
+		if limit > 0 && i >= limit {
+			break
+		}
+		if err := emit(r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func handleStandings(ctx context.Context, in standingsInput, emit func(*DriverStanding) error) error {
+	standings, err := in.Client.Standings(ctx, in.Season)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	limit := in.Limit
+	for i, s := range standings {
+		if limit > 0 && i >= limit {
+			break
+		}
+		if err := emit(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func handleConstructorStandings(ctx context.Context, in constructorStandingsInput, emit func(*ConstructorStanding) error) error {
+	standings, err := in.Client.ConstructorStandings(ctx, in.Season)
+	if err != nil {
+		return mapErr(err)
+	}
+	limit := in.Limit
+	for i, s := range standings {
+		if limit > 0 && i >= limit {
+			break
+		}
+		if err := emit(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func handleDrivers(ctx context.Context, in driversInput, emit func(*Driver) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 30
+	}
+	drivers, err := in.Client.Drivers(ctx, limit, 0)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, d := range drivers {
+		if err := emit(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func handleSchedule(ctx context.Context, in scheduleInput, emit func(*Race) error) error {
+	races, err := in.Client.Schedule(ctx, in.Season)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, r := range races {
+		if err := emit(r); err != nil {
 			return err
 		}
 	}
@@ -130,44 +228,31 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 
 // --- Resolver: the URI-native string functions, pure and network-free ---
 
-// Classify turns any accepted input — a bare path or a full ergast.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns any accepted input into the canonical (type, id).
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
+	if input == "" {
 		return "", "", errs.Usage("unrecognized ergast reference: %q", input)
 	}
-	return "page", id, nil
+	return "schedule", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "schedule":
+		return fmt.Sprintf("%s/%s/races.json", BaseURL, id), nil
+	case "standings":
+		return fmt.Sprintf("%s/%s/driverStandings.json", BaseURL, id), nil
+	case "results":
+		return fmt.Sprintf("%s/%s/results/1.json", BaseURL, id), nil
+	default:
 		return "", errs.Usage("ergast has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
 }
 
 // mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// exit code.
 func mapErr(err error) error {
 	return err
 }
+
